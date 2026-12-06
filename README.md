@@ -47,6 +47,7 @@ every time a new draw command is added the batch optimizer looks back up to the 
 if it finds a previous draw command that meets the following criteria:
 
 * The new draw command and previous command uses the *same primitive pipeline*
+* The new draw command and previous command uses the *same blend mode*
 * The new draw command and previous command uses the *same shader uniforms*
 * The new draw command and previous command uses the *same texture bindings*
 * The new draw command and previous command does not have another intermediary

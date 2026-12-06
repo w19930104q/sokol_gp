@@ -52,6 +52,7 @@ every time a new draw command is added the batch optimizer looks back up to the 
 if it finds a previous draw command that meets the following criteria:
 
 * The new draw command and previous command uses the *same primitive pipeline*
+* The new draw command and previous command uses the *same blend mode*
 * The new draw command and previous command uses the *same shader uniforms*
 * The new draw command and previous command uses the *same texture bindings*
 * The new draw command and previous command does not have another intermediary
@@ -695,6 +696,7 @@ typedef struct _sgp_draw_args {
     sg_pipeline pip;
     sgp_textures_uniform textures;
     _sgp_region region;
+    sgp_blend_mode blend_mode;
     uint32_t uniform_index;
     uint32_t vertex_index;
     uint32_t num_vertices;
@@ -2003,8 +2005,10 @@ void sgp_flush(void) {
     uint32_t cur_pip_id = _SGP_IMPOSSIBLE_ID;
     uint32_t cur_uniform_index = _SGP_IMPOSSIBLE_ID;
     uint32_t cur_imgs_id[SGP_TEXTURE_SLOTS];
+    uint32_t cur_smps_id[SGP_TEXTURE_SLOTS];
     for (int i=0;i<SGP_TEXTURE_SLOTS;++i) {
         cur_imgs_id[i] = _SGP_IMPOSSIBLE_ID;
+        cur_smps_id[i] = _SGP_IMPOSSIBLE_ID;
     }
 
     // define the resource bindings
@@ -2052,9 +2056,10 @@ void sgp_flush(void) {
                             smp_id = args->textures.samplers[j].id;
                         }
                     }
-                    if (cur_imgs_id[j] != img_id) {
-                        // when an image binding change we need to re-apply bindings
+                    if (cur_imgs_id[j] != img_id || cur_smps_id[j] != smp_id) {
+                        // when a texture binding changes we need to re-apply bindings
                         cur_imgs_id[j] = img_id;
+                        cur_smps_id[j] = smp_id;
                         bind.images[j].id = img_id;
                         bind.samplers[j].id = smp_id;
                         apply_bindings = true;
@@ -2485,7 +2490,7 @@ static inline bool _sgp_region_overlaps(_sgp_region a, _sgp_region b) {
     return !(a.x2 <= b.x1 || b.x2 <= a.x1  || a.y2 <= b.y1 || b.y2 <= a.y1);
 }
 
-static bool _sgp_merge_batch_command(sg_pipeline pip, sgp_textures_uniform textures, sgp_uniform* uniform, _sgp_region region, uint32_t vertex_index, uint32_t num_vertices) {
+static bool _sgp_merge_batch_command(sg_pipeline pip, sgp_blend_mode blend_mode, sgp_textures_uniform textures, sgp_uniform* uniform, _sgp_region region, uint32_t vertex_index, uint32_t num_vertices) {
 #if SGP_BATCH_OPTIMIZER_DEPTH > 0
     _sgp_command* prev_cmd = NULL;
     _sgp_command* inter_cmds[SGP_BATCH_OPTIMIZER_DEPTH];
@@ -2511,8 +2516,9 @@ static bool _sgp_merge_batch_command(sg_pipeline pip, sgp_textures_uniform textu
             break;
         }
 
-        // can only batch commands with the same bindings and uniforms
+        // can only batch commands with the same pipeline, state, bindings and uniforms
         if (cmd->args.draw.pip.id == pip.id &&
+            cmd->args.draw.blend_mode == blend_mode &&
             memcmp(&textures, &cmd->args.draw.textures, sizeof(sgp_textures_uniform)) == 0 &&
             (!uniform || memcmp(uniform, &_sgp.uniforms[cmd->args.draw.uniform_index], sizeof(sgp_uniform)) == 0)) {
             prev_cmd = cmd;
@@ -2617,6 +2623,7 @@ static bool _sgp_merge_batch_command(sg_pipeline pip, sgp_textures_uniform textu
         cmd->args.draw.pip = pip;
         cmd->args.draw.textures = textures;
         cmd->args.draw.region = prev_region;
+        cmd->args.draw.blend_mode = blend_mode;
         cmd->args.draw.uniform_index = prev_cmd->args.draw.uniform_index;
         cmd->args.draw.vertex_index = vertex_index;
         cmd->args.draw.num_vertices = num_vertices;
@@ -2627,6 +2634,7 @@ static bool _sgp_merge_batch_command(sg_pipeline pip, sgp_textures_uniform textu
     return true;
 #else
     _SOKOL_UNUSED(pip);
+    _SOKOL_UNUSED(blend_mode);
     _SOKOL_UNUSED(textures);
     _SOKOL_UNUSED(uniform);
     _SOKOL_UNUSED(region);
@@ -2658,7 +2666,7 @@ static void _sgp_queue_draw(sg_pipeline pip, _sgp_region region, uint32_t vertex
 
     // try to merge on previous command to draw in a batch
     if (primitive_type != SG_PRIMITIVETYPE_TRIANGLE_STRIP && primitive_type != SG_PRIMITIVETYPE_LINE_STRIP &&
-        _sgp_merge_batch_command(pip, _sgp.state.textures, uniform, region, vertex_index, num_vertices)) {
+        _sgp_merge_batch_command(pip, _sgp.state.blend_mode, _sgp.state.textures, uniform, region, vertex_index, num_vertices)) {
         return;
     }
 
@@ -2689,6 +2697,7 @@ static void _sgp_queue_draw(sg_pipeline pip, _sgp_region region, uint32_t vertex
     cmd->args.draw.pip = pip;
     cmd->args.draw.textures = _sgp.state.textures;
     cmd->args.draw.region = region;
+    cmd->args.draw.blend_mode = _sgp.state.blend_mode;
     cmd->args.draw.uniform_index = uniform_index;
     cmd->args.draw.vertex_index = vertex_index;
     cmd->args.draw.num_vertices = num_vertices;
