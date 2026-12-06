@@ -286,6 +286,13 @@ Check the cheat sheet or the header for more.
 To save and restore the transformation state you should call `sgp_push_transform()` and
 later `sgp_pop_transform()`.
 
+`sgp_scissor(x, y, w, h)` uses the same current projection and transformation as
+drawing coordinates. Its rectangle corners are mapped through the canvas MVP, so
+a rotated or scaled scissor box follows the nested transform chain. The GPU
+scissor is used as a conservative axis-aligned bound, while filled triangles,
+lines and points are clipped against the exact transformed convex rectangle.
+`sgp_reset_scissor()` restores the default viewport-wide clip.
+
 ## Drawing primitives
 
 The library provides drawing functions for all the basic primitives, that is,

@@ -540,6 +540,11 @@ typedef struct sgp_state {
     sgp_isize frame_size;
     sgp_irect viewport;
     sgp_irect scissor;
+    /* Clip rectangle mapped through the same projection/transform as vertices.
+       The quad is stored in normalized device coordinates, ordered counter-clockwise. */
+    bool clip_active;
+    bool clip_empty;
+    sgp_vec2 clip_quad[4];
     sgp_mat2x3 proj;
     sgp_mat2x3 transform;
     sgp_mat2x3 mvp;
@@ -625,7 +630,7 @@ SOKOL_GP_API_DECL void sgp_reset_sampler(int channel);                      /* R
 /* State change functions for all pipelines. */
 SOKOL_GP_API_DECL void sgp_viewport(int x, int y, int w, int h);            /* Sets the screen area to draw into. */
 SOKOL_GP_API_DECL void sgp_reset_viewport(void);                            /* Reset viewport to default values (0, 0, width, height). */
-SOKOL_GP_API_DECL void sgp_scissor(int x, int y, int w, int h);             /* Set clip rectangle in the viewport. */
+SOKOL_GP_API_DECL void sgp_scissor(int x, int y, int w, int h);             /* Set clip rectangle in current canvas coordinates, transformed like primitives. */
 SOKOL_GP_API_DECL void sgp_reset_scissor(void);                             /* Resets clip rectangle to default (viewport bounds). */
 SOKOL_GP_API_DECL void sgp_reset_state(void);                               /* Reset all state to default values. */
 
@@ -1945,6 +1950,9 @@ void sgp_begin(int width, int height) {
     _sgp.state.viewport.w = width; _sgp.state.viewport.h = height;
     _sgp.state.scissor.x = 0; _sgp.state.scissor.y = 0;
     _sgp.state.scissor.w = -1; _sgp.state.scissor.h = -1;
+    _sgp.state.clip_active = false;
+    _sgp.state.clip_empty = false;
+    memset(_sgp.state.clip_quad, 0, sizeof(_sgp.state.clip_quad));
     _sgp.state.proj = _sgp_default_proj(width, height);
     _sgp.state.transform = _sgp_mat3_identity;
     _sgp.state.mvp = _sgp.state.proj;
@@ -2111,6 +2119,97 @@ static inline sgp_mat2x3 _sgp_mul_proj_transform(sgp_mat2x3* proj, sgp_mat2x3* t
         {y*transform->v[1][0], y*transform->v[1][1], y*transform->v[1][2]+proj->v[1][2]}
     }};
     return m;
+}
+
+static inline sgp_vec2 _sgp_transform_canvas_point(const sgp_mat2x3* m, sgp_vec2 p) {
+    return (sgp_vec2){
+        m->v[0][0] * p.x + m->v[0][1] * p.y + m->v[0][2],
+        m->v[1][0] * p.x + m->v[1][1] * p.y + m->v[1][2]
+    };
+}
+
+typedef struct _sgp_clip_setup {
+    bool active;
+    bool empty;
+    sgp_vec2 quad[4];
+    sgp_irect scissor;
+} _sgp_clip_setup;
+
+/* Map the integer scissor rectangle with the current canvas MVP and derive
+   the conservative axis-aligned hardware scissor in framebuffer coordinates.
+   The returned quad is the exact convex clip used by CPU geometry clipping. */
+static _sgp_clip_setup _sgp_make_clip_setup(int x, int y, int w, int h) {
+    _sgp_clip_setup setup;
+    memset(&setup, 0, sizeof(setup));
+
+    if (w < 0 && h < 0) {
+        setup.active = false;
+        setup.scissor.x = 0;
+        setup.scissor.y = 0;
+        setup.scissor.w = _sgp.state.frame_size.w;
+        setup.scissor.h = _sgp.state.frame_size.h;
+        return setup;
+    }
+
+    setup.active = true;
+    const sgp_vec2 corners[4] = {
+        {(float)x,       (float)y},
+        {(float)(x + w), (float)y},
+        {(float)(x + w), (float)(y + h)},
+        {(float)x,       (float)(y + h)}
+    };
+    for (uint32_t i = 0; i < 4; ++i) {
+        setup.quad[i] = _sgp_transform_canvas_point(&_sgp.state.mvp, corners[i]);
+    }
+
+    /* Keep the clip polygon counter-clockwise in NDC so edge half-planes
+       have a consistent interior side. */
+    float signed_area2 = 0.0f;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const sgp_vec2* a = &setup.quad[i];
+        const sgp_vec2* b = &setup.quad[(i + 1) & 3];
+        signed_area2 += a->x * b->y - b->x * a->y;
+    }
+    if (signed_area2 < 0.0f) {
+        sgp_vec2 tmp;
+        tmp = setup.quad[0]; setup.quad[0] = setup.quad[3]; setup.quad[3] = tmp;
+        tmp = setup.quad[1]; setup.quad[1] = setup.quad[2]; setup.quad[2] = tmp;
+    }
+
+    if (w <= 0 || h <= 0 || fabsf(signed_area2) < 1.0e-12f) {
+        setup.empty = true;
+    }
+
+    float min_x = setup.quad[0].x, max_x = setup.quad[0].x;
+    float min_y = setup.quad[0].y, max_y = setup.quad[0].y;
+    for (uint32_t i = 1; i < 4; ++i) {
+        min_x = _sg_min(min_x, setup.quad[i].x);
+        max_x = _sg_max(max_x, setup.quad[i].x);
+        min_y = _sg_min(min_y, setup.quad[i].y);
+        max_y = _sg_max(max_y, setup.quad[i].y);
+    }
+
+    const sgp_irect* vp = &_sgp.state.viewport;
+    float local_x0 = (min_x + 1.0f) * 0.5f * (float)vp->w;
+    float local_x1 = (max_x + 1.0f) * 0.5f * (float)vp->w;
+    float local_y0 = (1.0f - max_y) * 0.5f * (float)vp->h;
+    float local_y1 = (1.0f - min_y) * 0.5f * (float)vp->h;
+
+    int gx0 = (int)floorf((float)vp->x + local_x0);
+    int gy0 = (int)floorf((float)vp->y + local_y0);
+    int gx1 = (int)ceilf((float)vp->x + local_x1);
+    int gy1 = (int)ceilf((float)vp->y + local_y1);
+
+    gx0 = _sg_max(0, gx0);
+    gy0 = _sg_max(0, gy0);
+    gx1 = _sg_min(_sgp.state.frame_size.w, gx1);
+    gy1 = _sg_min(_sgp.state.frame_size.h, gy1);
+
+    setup.scissor.x = gx0;
+    setup.scissor.y = gy0;
+    setup.scissor.w = _sg_max(0, gx1 - gx0);
+    setup.scissor.h = _sg_max(0, gy1 - gy0);
+    return setup;
 }
 
 void sgp_project(float left, float right, float top, float bottom) {
@@ -2430,9 +2529,14 @@ void sgp_scissor(int x, int y, int w, int h) {
     SOKOL_ASSERT(_sgp.init_cookie == _SGP_INIT_COOKIE);
     SOKOL_ASSERT(_sgp.cur_state > 0);
 
-    // skip in case of the same scissor
+    _sgp_clip_setup clip_setup = _sgp_make_clip_setup(x, y, w, h);
+
+    // Skip an unchanged state, including an unchanged transformed clip.
     if (_sgp.state.scissor.x == x && _sgp.state.scissor.y == y &&
-       _sgp.state.scissor.w == w && _sgp.state.scissor.h == h) {
+       _sgp.state.scissor.w == w && _sgp.state.scissor.h == h &&
+       _sgp.state.clip_active == clip_setup.active &&
+       _sgp.state.clip_empty == clip_setup.empty &&
+       memcmp(_sgp.state.clip_quad, clip_setup.quad, sizeof(clip_setup.quad)) == 0) {
         return;
     }
 
@@ -2445,21 +2549,15 @@ void sgp_scissor(int x, int y, int w, int h) {
         return;
     }
 
-    // coordinate scissor in viewport subspace
-    sgp_irect viewport_scissor = {_sgp.state.viewport.x + x, _sgp.state.viewport.y + y, w, h};
-
-    // reset scissor
-    if (w < 0 && h  < 0) {
-        viewport_scissor.x = 0; viewport_scissor.y = 0;
-        viewport_scissor.w = _sgp.state.frame_size.w; viewport_scissor.h = _sgp.state.frame_size.h;
-    }
-
     memset(cmd, 0, sizeof(_sgp_command));
     cmd->cmd = SGP_COMMAND_SCISSOR;
-    cmd->args.scissor = viewport_scissor;
+    cmd->args.scissor = clip_setup.scissor;
 
     sgp_irect scissor = {x, y, w, h};
     _sgp.state.scissor = scissor;
+    _sgp.state.clip_active = clip_setup.active;
+    _sgp.state.clip_empty = clip_setup.empty;
+    memcpy(_sgp.state.clip_quad, clip_setup.quad, sizeof(_sgp.state.clip_quad));
 }
 
 void sgp_reset_scissor(void) {
@@ -2636,6 +2734,172 @@ static bool _sgp_merge_batch_command(sg_pipeline pip, sgp_textures_uniform textu
 #endif // SGP_BATCH_OPTIMIZER_DEPTH > 0
 }
 
+#define _SGP_CLIP_MAX_POLY_VERTICES 16
+
+static inline bool _sgp_clip_edge_inside(const sgp_vec2* p, const sgp_vec2* a, const sgp_vec2* b) {
+    float ex = b->x - a->x;
+    float ey = b->y - a->y;
+    float len = sqrtf(ex * ex + ey * ey);
+    if (len < 1.0e-12f) {
+        return false;
+    }
+    float distance = (ex * (p->y - a->y) - ey * (p->x - a->x)) / len;
+    return distance >= -1.0e-6f;
+}
+
+static inline bool _sgp_clip_point_inside(const sgp_vec2* p, const sgp_vec2* quad) {
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (!_sgp_clip_edge_inside(p, &quad[i], &quad[(i + 1) & 3])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint8_t _sgp_lerp_color_channel(uint8_t a, uint8_t b, float t) {
+    float value = ((float)a / 255.0f + (((float)b / 255.0f) - ((float)a / 255.0f)) * t) * 255.0f;
+    return (uint8_t)_sg_clamp(value + 0.5f, 0.0f, 255.0f);
+}
+
+static void _sgp_vertex_lerp(sgp_vertex* dst, const sgp_vertex* a, const sgp_vertex* b, float t) {
+    t = _sg_clamp(t, 0.0f, 1.0f);
+    dst->position.x = a->position.x + (b->position.x - a->position.x) * t;
+    dst->position.y = a->position.y + (b->position.y - a->position.y) * t;
+    dst->texcoord.x = a->texcoord.x + (b->texcoord.x - a->texcoord.x) * t;
+    dst->texcoord.y = a->texcoord.y + (b->texcoord.y - a->texcoord.y) * t;
+    dst->color.r = _sgp_lerp_color_channel(a->color.r, b->color.r, t);
+    dst->color.g = _sgp_lerp_color_channel(a->color.g, b->color.g, t);
+    dst->color.b = _sgp_lerp_color_channel(a->color.b, b->color.b, t);
+    dst->color.a = _sgp_lerp_color_channel(a->color.a, b->color.a, t);
+}
+
+static float _sgp_clip_intersection_t(const sgp_vec2* from, const sgp_vec2* to, const sgp_vec2* a, const sgp_vec2* b) {
+    float ex = b->x - a->x;
+    float ey = b->y - a->y;
+    float d_from = ex * (from->y - a->y) - ey * (from->x - a->x);
+    float d_to = ex * (to->y - a->y) - ey * (to->x - a->x);
+    float denominator = d_from - d_to;
+    if (fabsf(denominator) < 1.0e-12f) {
+        return 0.0f;
+    }
+    return _sg_clamp(d_from / denominator, 0.0f, 1.0f);
+}
+
+/* Clip one triangle against the convex four-corner clip and return a triangle list. */
+static uint32_t _sgp_clip_triangle(const sgp_vertex* triangle, const sgp_vec2* quad, sgp_vertex* dst) {
+    sgp_vertex polygon_a[_SGP_CLIP_MAX_POLY_VERTICES];
+    sgp_vertex polygon_b[_SGP_CLIP_MAX_POLY_VERTICES];
+    memcpy(polygon_a, triangle, 3 * sizeof(sgp_vertex));
+    uint32_t count = 3;
+
+    for (uint32_t edge = 0; edge < 4; ++edge) {
+        const sgp_vec2* a = &quad[edge];
+        const sgp_vec2* b = &quad[(edge + 1) & 3];
+        uint32_t out_count = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const sgp_vertex* current = &polygon_a[i];
+            const sgp_vertex* previous = &polygon_a[(i + count - 1) % count];
+            bool current_inside = _sgp_clip_edge_inside(&current->position, a, b);
+            bool previous_inside = _sgp_clip_edge_inside(&previous->position, a, b);
+
+            if (current_inside) {
+                if (!previous_inside) {
+                    float t = _sgp_clip_intersection_t(&previous->position, &current->position, a, b);
+                    _sgp_vertex_lerp(&polygon_b[out_count++], previous, current, t);
+                }
+                polygon_b[out_count++] = *current;
+            } else if (previous_inside) {
+                float t = _sgp_clip_intersection_t(&previous->position, &current->position, a, b);
+                _sgp_vertex_lerp(&polygon_b[out_count++], previous, current, t);
+            }
+            if (out_count >= _SGP_CLIP_MAX_POLY_VERTICES) {
+                return 0;
+            }
+        }
+        memcpy(polygon_a, polygon_b, out_count * sizeof(sgp_vertex));
+        count = out_count;
+        if (count == 0) {
+            return 0;
+        }
+    }
+
+    if (count < 3) {
+        return 0;
+    }
+
+    uint32_t written = 0;
+    for (uint32_t i = 1; i + 1 < count; ++i) {
+        dst[written++] = polygon_a[0];
+        dst[written++] = polygon_a[i];
+        dst[written++] = polygon_a[i + 1];
+    }
+    return written;
+}
+
+/* Clip one line segment against the convex clip and return its two endpoints. */
+static uint32_t _sgp_clip_segment(const sgp_vertex* a, const sgp_vertex* b, const sgp_vec2* quad, sgp_vertex* dst) {
+    float t0 = 0.0f;
+    float t1 = 1.0f;
+    float dx = b->position.x - a->position.x;
+    float dy = b->position.y - a->position.y;
+
+    for (uint32_t edge = 0; edge < 4; ++edge) {
+        const sgp_vec2* ca = &quad[edge];
+        const sgp_vec2* cb = &quad[(edge + 1) & 3];
+        float ex = cb->x - ca->x;
+        float ey = cb->y - ca->y;
+        float side_a = ex * (a->position.y - ca->y) - ey * (a->position.x - ca->x);
+        float side_delta = ex * dy - ey * dx;
+
+        if (fabsf(side_delta) < 1.0e-12f) {
+            if (side_a < -1.0e-5f) {
+                return 0;
+            }
+            continue;
+        }
+
+        float t = -side_a / side_delta;
+        if (side_delta > 0.0f) {
+            t0 = _sg_max(t0, t);
+        } else {
+            t1 = _sg_min(t1, t);
+        }
+    }
+
+    t0 = _sg_clamp(t0, 0.0f, 1.0f);
+    t1 = _sg_clamp(t1, 0.0f, 1.0f);
+    if (t0 > t1 + 1.0e-6f) {
+        return 0;
+    }
+    if (t1 < t0) {
+        float tmp = t0; t0 = t1; t1 = tmp;
+    }
+
+    _sgp_vertex_lerp(&dst[0], a, b, t0);
+    _sgp_vertex_lerp(&dst[1], a, b, t1);
+    return 2;
+}
+
+static uint32_t _sgp_clip_max_vertices(sg_primitive_type primitive_type, uint32_t count) {
+    switch (primitive_type) {
+        case SG_PRIMITIVETYPE_POINTS:
+        case SG_PRIMITIVETYPE_LINES:
+            return count;
+        case SG_PRIMITIVETYPE_LINE_STRIP:
+            return count > 0 ? (count - 1) * 2 : 0;
+        case SG_PRIMITIVETYPE_TRIANGLES:
+            /* A triangle clipped by a four-edge convex clip can produce at most
+               seven polygon vertices, hence at most fifteen triangulated vertices. */
+            return (count / 3) * 24;
+        case SG_PRIMITIVETYPE_TRIANGLE_STRIP:
+            return count >= 3 ? (count - 2) * 24 : 0;
+        default:
+            return count;
+    }
+}
+
+#undef _SGP_CLIP_MAX_POLY_VERTICES
+
 static void _sgp_queue_draw(sg_pipeline pip, _sgp_region region, uint32_t vertex_index, uint32_t num_vertices, sg_primitive_type primitive_type) {
     // override pipeline
     sgp_uniform* uniform = NULL;
@@ -2656,9 +2920,105 @@ static void _sgp_queue_draw(sg_pipeline pip, _sgp_region region, uint32_t vertex
         return;
     }
 
+    uint32_t queue_vertex_index = vertex_index;
+    uint32_t queue_num_vertices = num_vertices;
+    sg_primitive_type queue_primitive_type = primitive_type;
+
+    if (_sgp.state.clip_active && num_vertices > 0) {
+        const sgp_vertex* source_vertices = &_sgp.vertices[vertex_index];
+        uint32_t max_clipped_vertices = _sgp_clip_max_vertices(primitive_type, num_vertices);
+        uint32_t clip_vertex_index = _sgp.cur_vertex;
+        sgp_vertex* clipped_vertices = _sgp_next_vertices(max_clipped_vertices);
+        if (SOKOL_UNLIKELY(!clipped_vertices)) {
+            _sgp.cur_vertex -= num_vertices; // rollback allocated source vertices
+            return;
+        }
+
+        uint32_t clipped_count = 0;
+        sgp_vertex* clip_dst = clipped_vertices;
+        if (!_sgp.state.clip_empty && max_clipped_vertices > 0) {
+            switch (primitive_type) {
+                case SG_PRIMITIVETYPE_TRIANGLES: {
+                    uint32_t triangle_count = num_vertices / 3;
+                    for (uint32_t i = 0; i < triangle_count; ++i) {
+                        uint32_t written = _sgp_clip_triangle(&source_vertices[i * 3], _sgp.state.clip_quad, clip_dst);
+                        clip_dst += written;
+                        clipped_count += written;
+                    }
+                    queue_primitive_type = SG_PRIMITIVETYPE_TRIANGLES;
+                    break;
+                }
+                case SG_PRIMITIVETYPE_TRIANGLE_STRIP: {
+                    for (uint32_t i = 0; i + 2 < num_vertices; ++i) {
+                        sgp_vertex triangle[3] = {source_vertices[i], source_vertices[i + 1], source_vertices[i + 2]};
+                        uint32_t written = _sgp_clip_triangle(triangle, _sgp.state.clip_quad, clip_dst);
+                        clip_dst += written;
+                        clipped_count += written;
+                    }
+                    queue_primitive_type = SG_PRIMITIVETYPE_TRIANGLES;
+                    break;
+                }
+                case SG_PRIMITIVETYPE_LINES: {
+                    for (uint32_t i = 0; i + 1 < num_vertices; i += 2) {
+                        uint32_t written = _sgp_clip_segment(&source_vertices[i], &source_vertices[i + 1], _sgp.state.clip_quad, clip_dst);
+                        clip_dst += written;
+                        clipped_count += written;
+                    }
+                    queue_primitive_type = SG_PRIMITIVETYPE_LINES;
+                    break;
+                }
+                case SG_PRIMITIVETYPE_LINE_STRIP: {
+                    for (uint32_t i = 0; i + 1 < num_vertices; ++i) {
+                        uint32_t written = _sgp_clip_segment(&source_vertices[i], &source_vertices[i + 1], _sgp.state.clip_quad, clip_dst);
+                        clip_dst += written;
+                        clipped_count += written;
+                    }
+                    queue_primitive_type = SG_PRIMITIVETYPE_LINES;
+                    break;
+                }
+                case SG_PRIMITIVETYPE_POINTS: {
+                    for (uint32_t i = 0; i < num_vertices; ++i) {
+                        if (_sgp_clip_point_inside(&source_vertices[i].position, _sgp.state.clip_quad)) {
+                            *clip_dst++ = source_vertices[i];
+                            ++clipped_count;
+                        }
+                    }
+                    queue_primitive_type = SG_PRIMITIVETYPE_POINTS;
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        /* Release the conservative reserve; only the emitted clipped vertices are queued. */
+        _sgp.cur_vertex = clip_vertex_index + clipped_count;
+        if (clipped_count == 0) {
+            _sgp.cur_vertex = vertex_index; // drop the source allocation as well
+            return;
+        }
+
+        queue_vertex_index = clip_vertex_index;
+        queue_num_vertices = clipped_count;
+
+        /* Built-in pipelines are selected by topology. Custom pipelines keep the
+           pipeline supplied by the application, matching its declared primitive type. */
+        if (_sgp.state.pipeline.id == SG_INVALID_ID) {
+            pip = _sgp_lookup_pipeline(queue_primitive_type, _sgp.state.blend_mode);
+            if (SOKOL_UNLIKELY(pip.id == SG_INVALID_ID)) {
+                _sgp.cur_vertex = vertex_index;
+                return;
+            }
+        }
+    }
+
     // try to merge on previous command to draw in a batch
-    if (primitive_type != SG_PRIMITIVETYPE_TRIANGLE_STRIP && primitive_type != SG_PRIMITIVETYPE_LINE_STRIP &&
-        _sgp_merge_batch_command(pip, _sgp.state.textures, uniform, region, vertex_index, num_vertices)) {
+    // Clipped vertices are stored in a separate range after the original input
+    // vertices. Keep those commands independent so batch range extension cannot
+    // include the unclipped source gap.
+    if (!_sgp.state.clip_active &&
+        queue_primitive_type != SG_PRIMITIVETYPE_TRIANGLE_STRIP && queue_primitive_type != SG_PRIMITIVETYPE_LINE_STRIP &&
+        _sgp_merge_batch_command(pip, _sgp.state.textures, uniform, region, queue_vertex_index, queue_num_vertices)) {
         return;
     }
 
@@ -2671,7 +3031,7 @@ static void _sgp_queue_draw(sg_pipeline pip, _sgp_region region, uint32_t vertex
             // append new uniform
             sgp_uniform *next_uniform = _sgp_next_uniform();
             if (SOKOL_UNLIKELY(!next_uniform)) {
-                _sgp.cur_vertex -= num_vertices; // rollback allocated vertices
+                _sgp.cur_vertex = vertex_index; // rollback source and clipped vertices
                 return;
             }
             *next_uniform = _sgp.state.uniform;
@@ -2682,7 +3042,7 @@ static void _sgp_queue_draw(sg_pipeline pip, _sgp_region region, uint32_t vertex
     // append new draw command
     _sgp_command* cmd = _sgp_next_command();
     if (SOKOL_UNLIKELY(!cmd)) {
-        _sgp.cur_vertex -= num_vertices; // rollback allocated vertices
+        _sgp.cur_vertex = vertex_index; // rollback source and clipped vertices
         return;
     }
     cmd->cmd = SGP_COMMAND_DRAW;
@@ -2690,8 +3050,8 @@ static void _sgp_queue_draw(sg_pipeline pip, _sgp_region region, uint32_t vertex
     cmd->args.draw.textures = _sgp.state.textures;
     cmd->args.draw.region = region;
     cmd->args.draw.uniform_index = uniform_index;
-    cmd->args.draw.vertex_index = vertex_index;
-    cmd->args.draw.num_vertices = num_vertices;
+    cmd->args.draw.vertex_index = queue_vertex_index;
+    cmd->args.draw.num_vertices = queue_num_vertices;
 }
 
 static inline sgp_vec2 _sgp_mat3_vec2_mul(const sgp_mat2x3* m, const sgp_vec2* v) {
