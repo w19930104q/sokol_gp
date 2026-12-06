@@ -687,6 +687,42 @@ enum {
     _SGP_MAX_STACK_DEPTH = 64
 };
 
+/*
+ * SGP submits vertex ranges through Sokol's non-indexed draw path.  The chunk
+ * size uses the UINT16 index range as the compatibility boundary so a batch
+ * is split before local vertex numbering can wrap.  Chunks are aligned to
+ * list-primitive boundaries so a line pair or triangle is never divided
+ * between two draw calls and no edge is created across the split.
+ */
+#define _SGP_UINT16_INDEX_MAX 0xFFFFu
+#define _SGP_INDEX_BATCH_MAX_VERTICES _SGP_UINT16_INDEX_MAX
+
+static uint32_t _sgp_primitive_vertex_stride(sg_primitive_type primitive_type) {
+    switch (primitive_type) {
+        case SG_PRIMITIVETYPE_LINES:
+            return 2;
+        case SG_PRIMITIVETYPE_TRIANGLES:
+            return 3;
+        default:
+            /* Points and strip/fan topologies are separate draw ranges once
+             * each chunk is submitted with sg_draw(). */
+            return 1;
+    }
+}
+
+static uint32_t _sgp_next_draw_chunk_count(sg_primitive_type primitive_type, uint32_t remaining_vertices) {
+    uint32_t stride = _sgp_primitive_vertex_stride(primitive_type);
+    uint32_t chunk_count = remaining_vertices < _SGP_INDEX_BATCH_MAX_VERTICES ?
+                           remaining_vertices : _SGP_INDEX_BATCH_MAX_VERTICES;
+    chunk_count -= chunk_count % stride;
+    if (SOKOL_UNLIKELY(chunk_count == 0)) {
+        /* An incomplete primitive can reach here only for invalid input;
+         * keep the remaining range in one draw instead of emitting zero. */
+        return remaining_vertices;
+    }
+    return chunk_count;
+}
+
 typedef struct _sgp_region {
     float x1, y1, x2, y2;
 } _sgp_region;
@@ -695,6 +731,7 @@ typedef struct _sgp_draw_args {
     sg_pipeline pip;
     sgp_textures_uniform textures;
     _sgp_region region;
+    sg_primitive_type primitive_type;
     uint32_t uniform_index;
     uint32_t vertex_index;
     uint32_t num_vertices;
@@ -2080,8 +2117,20 @@ void sgp_flush(void) {
                         sg_apply_uniforms(SGP_UNIFORM_SLOT_FRAGMENT, &uniform_range);
                     }
                 }
-                //  draw
-                sg_draw((int)(args->vertex_index - base_vertex), (int)args->num_vertices, 1);
+                // Draw the command in ranges that stay below the UINT16 index
+                // boundary.  Every chunk uses the same uploaded vertex base;
+                // only the local base element and range advance together.
+                uint32_t command_base_element = args->vertex_index - base_vertex;
+                uint32_t chunk_offset = 0;
+                uint32_t remaining_vertices = args->num_vertices;
+                while (remaining_vertices > 0) {
+                    uint32_t chunk_vertices = _sgp_next_draw_chunk_count(
+                        args->primitive_type, remaining_vertices);
+                    sg_draw((int)(command_base_element + chunk_offset),
+                            (int)chunk_vertices, 1);
+                    chunk_offset += chunk_vertices;
+                    remaining_vertices -= chunk_vertices;
+                }
                 break;
             }
             case SGP_COMMAND_NONE: {
@@ -2615,6 +2664,7 @@ static bool _sgp_merge_batch_command(sg_pipeline pip, sgp_textures_uniform textu
         // configure the draw command
         cmd->cmd = SGP_COMMAND_DRAW;
         cmd->args.draw.pip = pip;
+        cmd->args.draw.primitive_type = prev_cmd->args.draw.primitive_type;
         cmd->args.draw.textures = textures;
         cmd->args.draw.region = prev_region;
         cmd->args.draw.uniform_index = prev_cmd->args.draw.uniform_index;
@@ -2687,6 +2737,7 @@ static void _sgp_queue_draw(sg_pipeline pip, _sgp_region region, uint32_t vertex
     }
     cmd->cmd = SGP_COMMAND_DRAW;
     cmd->args.draw.pip = pip;
+    cmd->args.draw.primitive_type = primitive_type;
     cmd->args.draw.textures = _sgp.state.textures;
     cmd->args.draw.region = region;
     cmd->args.draw.uniform_index = uniform_index;
