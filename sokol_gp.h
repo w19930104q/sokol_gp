@@ -2003,8 +2003,10 @@ void sgp_flush(void) {
     uint32_t cur_pip_id = _SGP_IMPOSSIBLE_ID;
     uint32_t cur_uniform_index = _SGP_IMPOSSIBLE_ID;
     uint32_t cur_imgs_id[SGP_TEXTURE_SLOTS];
+    uint32_t cur_smps_id[SGP_TEXTURE_SLOTS];
     for (int i=0;i<SGP_TEXTURE_SLOTS;++i) {
         cur_imgs_id[i] = _SGP_IMPOSSIBLE_ID;
+        cur_smps_id[i] = _SGP_IMPOSSIBLE_ID;
     }
 
     // define the resource bindings
@@ -2052,9 +2054,10 @@ void sgp_flush(void) {
                             smp_id = args->textures.samplers[j].id;
                         }
                     }
-                    if (cur_imgs_id[j] != img_id) {
-                        // when an image binding change we need to re-apply bindings
+                    if (cur_imgs_id[j] != img_id || cur_smps_id[j] != smp_id) {
+                        // when an image or sampler binding change we need to re-apply bindings
                         cur_imgs_id[j] = img_id;
+                        cur_smps_id[j] = smp_id;
                         bind.images[j].id = img_id;
                         bind.samplers[j].id = smp_id;
                         apply_bindings = true;

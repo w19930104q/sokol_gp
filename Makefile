@@ -93,6 +93,14 @@ SAMPLES=\
 
 all: $(SAMPLES)
 
+TESTS=\
+	build/test-dual-atlas$(OUTEXT)
+
+tests: $(TESTS)
+
+check: tests
+	./build/test-dual-atlas$(OUTEXT)
+
 shaders: $(SHADERS)
 
 clean:
@@ -102,6 +110,10 @@ clean-shaders:
 	rm -f $(SHADERS)
 
 $(OUTDIR)/%$(OUTEXT): samples/%.c shaders/*.h thirdparty/*.h sokol_gp.h
+	@mkdir -p $(OUTDIR)
+	$(CC) -o $@ $< $(INCS) $(DEFS) $(CFLAGS) $(LIBS)
+
+$(OUTDIR)/%$(OUTEXT): tests/%.c shaders/*.h thirdparty/*.h sokol_gp.h
 	@mkdir -p $(OUTDIR)
 	$(CC) -o $@ $< $(INCS) $(DEFS) $(CFLAGS) $(LIBS)
 
@@ -119,7 +131,7 @@ update-thirdparty:
 	wget -O thirdparty/sokol_log.h https://raw.githubusercontent.com/floooh/sokol/master/sokol_log.h
 	wget -O thirdparty/stb_image.h https://raw.githubusercontent.com/nothings/stb/master/stb_image.h
 
-.PHONY: all shaders clean clean-shaders lint update-thirdparty
+.PHONY: all tests check shaders clean clean-shaders lint update-thirdparty
 
 test: all
 	./build/sample-rectangle$(OUTEXT)
